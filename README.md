@@ -1,0 +1,7 @@
+# Audio generators
+
+Portable Yamaha YM2612 and OPL3 rendering for audio applications. The TypeScript driver accepts WebAssembly bytes. The voice engine takes chip, channel state and gain evaluation from its caller. The caller owns storage, musical events, transport and output.
+
+The `vendor/ymfm` Git submodule pins `81aec25ccbb98f4873a255f7551ac4dadac59b4a`. The GPL-3.0 license covers this repository's own code. `THIRD_PARTY_NOTICES.txt` contains the ymfm and linked compiler runtime notices for distribution.
+
+The shipped `assets/ymfm.wasm` was built with WASI SDK 20.0.m. The component build entry point is `scripts/build-ymfm-wasm.ts`. Pass the path of the unpacked WASI SDK. Use `native/audio/CMakeLists.txt` for the native component build. The WASM module has no imports. Its ABI exports memory, initialization, malloc/free and the four `rachana_ymfm_*` functions. It renders up to 4096 interleaved stereo float32 frames per call at 8000-192000 Hz. Each active note has its own chip.
