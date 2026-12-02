@@ -1,21 +1,36 @@
 import type { GeneratorChannelState } from "./ymfm-synth";
 
+export interface NesWaveTable {
+  levels: 16 | 32 | 64;
+  steps: number[];
+}
+
+export interface NesStepEnvelopes {
+  stepMs: number;
+  volume?: number[];
+  pitch?: number[];
+  duty?: (0 | 1 | 2 | 3)[];
+}
+
 export interface NesPatch {
-  waveform: "pulse" | "triangle" | "noise-long" | "noise-short";
+  waveform: "pulse" | "triangle" | "noise-long" | "noise-short" | "custom";
   duty: 0 | 1 | 2 | 3;
   attackMs: number;
   decayMs: number;
   sustain: number;
   releaseMs: number;
+  customWave?: NesWaveTable;
+  stepEnvelopes?: NesStepEnvelopes;
 }
 
 type OscillatorState = { phase: number; noiseRegister: number };
 type Oscillator = (state: OscillatorState, step: number) => number;
+type EnvelopeStep = { endFrame: number; volume: number; pitchScale: number; oscillator: Oscillator };
 
 type Voice<GainEnvelope> = OscillatorState & {
   channel: number; pitch: number; velocity: number; gainEnvelope?: GainEnvelope;
   age: number; held: boolean; releaseFrame: number; releaseLevel: number;
-  cents: number; step: number;
+  cents: number; frequency: number; envelopeStep: number;
 };
 
 const pulseWidths = [1 / 8, 1 / 4, 1 / 2, 1 / 4] as const;
@@ -27,8 +42,9 @@ const noiseBoundaries = noiseClocks.slice(1).map((clock, idx) => Math.sqrt(clock
 function noiseClock(pitchHz: number) {
   // Map the MIDI note to the clock of a 32-step cycle, then select the closest hardware rate in pitch.
   const clock = pitchHz * 32;
-  const idx = noiseBoundaries.findIndex(boundary => clock >= boundary);
-  return noiseClocks[idx === -1 ? noiseClocks.length - 1 : idx];
+  let idx = 0;
+  while (idx < noiseBoundaries.length && clock < noiseBoundaries[idx]) idx++;
+  return noiseClocks[idx];
 }
 
 function makeTone(area: (phase: number) => number): Oscillator {
@@ -46,13 +62,21 @@ function makePulse(duty: NesPatch["duty"]) {
   return makeTone(phase => (Math.max(0, Math.min(width, phase - 1 / 8)) - phase * width) * scale);
 }
 
-const triangleSteps = Array.from({ length: 32 }, (_, idx) => idx < 16 ? 15 - 2 * idx : 2 * idx - 47);
-const triangleAreas = new Int16Array(32);
-for (let idx = 1; idx < triangleAreas.length; idx++) triangleAreas[idx] = triangleAreas[idx - 1] + triangleSteps[idx - 1];
-const triangle = makeTone(phase => {
-  const position = phase * 32, idx = Math.floor(position);
-  return (triangleAreas[idx] + triangleSteps[idx] * (position - idx)) / (32 * 15);
-});
+const pulses = [makePulse(0), makePulse(1), makePulse(2), makePulse(3)] as const;
+
+function makeSteppedWave(steps: readonly number[], span: number) {
+  const count = steps.length;
+  const mean = steps.reduce((sum, level) => sum + level, 0) / count;
+  const centered = Float64Array.from(steps, level => level - mean);
+  const areas = new Float64Array(count);
+  for (let idx = 1; idx < count; idx++) areas[idx] = areas[idx - 1] + centered[idx - 1];
+  return makeTone(phase => {
+    const position = phase * count, idx = Math.floor(position);
+    return (areas[idx] + centered[idx] * (position - idx)) / (count * span / 2);
+  });
+}
+
+const triangle = makeSteppedWave(Array.from({ length: 32 }, (_, idx) => idx < 16 ? 15 - idx : idx - 16), 15);
 
 function makeNoise(tap: 1 | 6): Oscillator {
   return (state, step) => {
@@ -74,10 +98,33 @@ function makeNoise(tap: 1 | 6): Oscillator {
   };
 }
 
+function compileSteps(patch: NesPatch, sampleRate: number): EnvelopeStep[] {
+  let oscillator: Oscillator;
+  if (patch.waveform === "pulse") oscillator = pulses[patch.duty];
+  else if (patch.waveform === "triangle") oscillator = triangle;
+  else if (patch.waveform === "custom") {
+    const table = patch.customWave!;
+    oscillator = makeSteppedWave(table.steps, table.levels - 1);
+  } else oscillator = makeNoise(patch.waveform === "noise-short" ? 6 : 1);
+  const envelopes = patch.stepEnvelopes, volume = envelopes?.volume, pitch = envelopes?.pitch;
+  const duty = patch.waveform === "pulse" ? envelopes?.duty : undefined;
+  const count = Math.max(1, volume?.length ?? 0, pitch?.length ?? 0, duty?.length ?? 0);
+  const stepMs = envelopes?.stepMs ?? 0;
+  return Array.from({ length: count }, (_, idx) => {
+    const dutyValue = duty?.[Math.min(idx, duty.length - 1)];
+    return {
+      endFrame: idx === count - 1 ? Infinity : Math.ceil((idx + 1) * stepMs * sampleRate / 1000),
+      volume: (volume?.[Math.min(idx, volume.length - 1)] ?? 15) / 15,
+      pitchScale: 2 ** ((pitch?.[Math.min(idx, pitch.length - 1)] ?? 0) / 12),
+      oscillator: dutyValue === undefined ? oscillator : pulses[dutyValue],
+    };
+  });
+}
+
 export class NesSynth<GainEnvelope> {
   private readonly voices = new Map<number, Voice<GainEnvelope>>();
   private readonly noteBends = new Map<string, number>();
-  private readonly oscillator: Oscillator;
+  private readonly steps: readonly EnvelopeStep[];
   private readonly hasNoiseClock: boolean;
   private readonly attackFrames: number;
   private readonly decayFrames: number;
@@ -87,9 +134,7 @@ export class NesSynth<GainEnvelope> {
 
   constructor(patch: NesPatch, private readonly sampleRate: number, private readonly channelState: (channel: number) => GeneratorChannelState, private readonly gainAt: (envelope: GainEnvelope, position: number) => number) {
     this.hasNoiseClock = patch.waveform === "noise-long" || patch.waveform === "noise-short";
-    if (patch.waveform === "pulse") this.oscillator = makePulse(patch.duty);
-    else if (patch.waveform === "triangle") this.oscillator = triangle;
-    else this.oscillator = makeNoise(patch.waveform === "noise-short" ? 6 : 1);
+    this.steps = compileSteps(patch, sampleRate);
     this.attackFrames = Math.round(patch.attackMs * sampleRate / 1000);
     this.decayFrames = Math.round(patch.decayMs * sampleRate / 1000);
     this.sustain = patch.sustain;
@@ -100,7 +145,7 @@ export class NesSynth<GainEnvelope> {
 
   noteOn(channel: number, pitch: number, velocity: number, gainEnvelope?: GainEnvelope) {
     const attack = ++this.sequence;
-    this.voices.set(attack, { channel, pitch, velocity: velocity / 127, gainEnvelope, phase: 0, noiseRegister: 1, age: 0, held: true, releaseFrame: -1, releaseLevel: 0, cents: NaN, step: 0 });
+    this.voices.set(attack, { channel, pitch, velocity: velocity / 127, gainEnvelope, phase: 0, noiseRegister: 1, age: 0, held: true, releaseFrame: -1, releaseLevel: 0, cents: NaN, frequency: 0, envelopeStep: 0 });
     return attack;
   }
 
@@ -145,19 +190,25 @@ export class NesSynth<GainEnvelope> {
       const noteBend = this.noteBends.get(`${voice.channel}:${voice.pitch}`);
       const cents = state.cents + (noteBend ?? state.bend) * state.bendRange * 100;
       if (voice.cents !== cents) {
-        const frequency = 440 * 2 ** ((voice.pitch - 69 + cents / 100) / 12);
-        voice.step = (this.hasNoiseClock ? noiseClock(frequency) : frequency) / this.sampleRate;
+        voice.frequency = 440 * 2 ** ((voice.pitch - 69 + cents / 100) / 12);
         voice.cents = cents;
       }
       const gain = state.muted ? 0 : state.gain * voice.velocity * (voice.gainEnvelope === undefined ? 1 : this.gainAt(voice.gainEnvelope, position)) * 0.25;
       const pan = Math.max(-1, Math.min(1, state.pan));
       const leftGain = gain * Math.cos((pan + 1) * Math.PI / 4), rightGain = gain * Math.sin((pan + 1) * Math.PI / 4);
       const voiceEnd = releasing ? Math.min(end, offset + this.releaseFrames - voice.releaseFrame) : end;
-      for (let idx = offset; idx < voiceEnd; idx++) {
-        const level = releasing ? voice.releaseLevel * (1 - voice.releaseFrame++ / this.releaseFrames) : this.heldLevel(voice.age++);
-        const sample = this.oscillator(voice, voice.step) * level;
-        left[idx] += sample * leftGain;
-        right[idx] += sample * rightGain;
+      let idx = offset;
+      while (idx < voiceEnd) {
+        while (voice.age >= this.steps[voice.envelopeStep].endFrame) voice.envelopeStep++;
+        const step = this.steps[voice.envelopeStep], frequency = voice.frequency * step.pitchScale;
+        const phaseStep = (this.hasNoiseClock ? noiseClock(frequency) : frequency) / this.sampleRate;
+        const stepEnd = releasing ? voiceEnd : Math.min(voiceEnd, idx + step.endFrame - voice.age);
+        for (; idx < stepEnd; idx++) {
+          const level = releasing ? voice.releaseLevel * (1 - voice.releaseFrame++ / this.releaseFrames) : this.heldLevel(voice.age++);
+          const sample = step.oscillator(voice, phaseStep) * level * step.volume;
+          left[idx] += sample * leftGain;
+          right[idx] += sample * rightGain;
+        }
       }
       if (voice.releaseFrame >= this.releaseFrames) this.voices.delete(attack);
     }
